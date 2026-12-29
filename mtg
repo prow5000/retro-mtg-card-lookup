@@ -1,0 +1,2274 @@
+#!/usr/bin/env python3
+"""Kaypro + Raspberry Pi Zero MTG card lookup tool.
+
+Designed for 80x24 monochrome 7-bit ASCII serial terminals (ADM-3A / Kaypro II,
+4, 10) hosted on a Raspberry Pi Zero. Uses only the Python 3 standard library
+(with optional `chafa` or `Pillow` for ASCII card art).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+VERSION = "2.2.0"
+USER_AGENT = f"KayproMTG/{VERSION}"
+SCRYFALL_API_HOST = "api.scryfall.com"
+DEFAULT_COLS = 79  # 79 (not 80) avoids ADM-3A/Kaypro col-80 auto-wrap
+DEFAULT_ROWS = 24
+DEFAULT_KAYPRO_CLEAR_DELAY = 0.25  # 250ms ADM-3A/Kaypro Z80 VRAM clear settle pause
+DEFAULT_PARTY_DELAY = 8.0  # Seconds per card in Party Mode
+ART_WIDTH = 38
+ART_HEIGHT = 19
+CACHE_TTL_SECONDS = 7 * 24 * 3600  # 7 days for card JSON & rulings
+MIN_API_INTERVAL = 0.1  # Scryfall asks for 50-100ms between API requests
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+ASCII_RAMP = " .:-=+*#%@"
+
+# Explicit Unicode -> 7-bit ASCII substitutions common on MTG cards
+UNICODE_MAP = {
+    "\u2014": "-",    # em-dash (type lines: "Creature — Elf")
+    "\u2013": "-",    # en-dash
+    "\u2212": "-",    # minus sign (planeswalker loyalty "-2")
+    "\u2022": "*",    # bullet (modal spells)
+    "\u2018": "'",    # left single quote
+    "\u2019": "'",    # right single quote
+    "\u201c": '"',    # left double quote
+    "\u201d": '"',    # right double quote
+    "\u2026": "...",  # ellipsis
+    "\u00a0": " ",    # non-breaking space
+    "\u00bd": "1/2",  # Un-set 1/2 power/toughness
+    "\u221e": "INF",  # infinity
+    "\u00d7": "x",    # multiplication sign
+    "\u00ae": "(R)",
+    "\u2122": "(TM)",
+    "\u00a9": "(C)",
+    "\u00c6": "AE",
+    "\u00e6": "ae",
+    "\u0152": "OE",
+    "\u0153": "oe",
+    "\u00df": "ss",
+}
+
+LEGALITY_FORMATS = [
+    ("standard", "Std"),
+    ("pioneer", "Pio"),
+    ("modern", "Mod"),
+    ("legacy", "Leg"),
+    ("vintage", "Vin"),
+    ("commander", "EDH"),
+    ("pauper", "Pau"),
+    ("historic", "His"),
+    ("brawl", "Brw"),
+    ("oathbreaker", "Oth"),
+]
+
+RARITY_TAG = {
+    "common": "C",
+    "uncommon": "U",
+    "rare": "R",
+    "mythic": "M",
+    "special": "S",
+    "bonus": "B",
+}
+
+
+# ---------------------------------------------------------------------------
+# Strict 7-bit ASCII & Terminal Helpers
+# ---------------------------------------------------------------------------
+
+def to_ascii(text: str) -> str:
+    """Convert Unicode text to strict printable 7-bit ASCII (preserving \\n)."""
+    if not text:
+        return ""
+    if text.isascii():
+        # Still strip control characters other than newline
+        return "".join(ch for ch in text if ch == "\n" or 32 <= ord(ch) <= 126)
+
+    import unicodedata
+
+    out: List[str] = []
+    for ch in text:
+        if ch == "\n":
+            out.append(ch)
+        elif ch in UNICODE_MAP:
+            out.append(UNICODE_MAP[ch])
+        elif 32 <= ord(ch) <= 126:
+            out.append(ch)
+        else:
+            norm = unicodedata.normalize("NFKD", ch)
+            for nch in norm:
+                if 32 <= ord(nch) <= 126:
+                    out.append(nch)
+    return "".join(out)
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI/VT escape sequences."""
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def clear_sequence(term_mode: str) -> str:
+    """Return screen-clear control sequence for the target terminal."""
+    if term_mode == "kaypro":
+        return "\x1a"  # ADM-3A / Kaypro Ctrl-Z clear screen + home cursor
+    if term_mode == "ansi":
+        return "\x1b[2J\x1b[H"
+    return ""
+
+
+def _drain_stdout() -> None:
+    """Wait until the OS serial UART has physically transmitted all buffered bytes."""
+    try:
+        if sys.stdout.isatty():
+            import termios
+            termios.tcdrain(sys.stdout.fileno())
+    except Exception:
+        pass
+
+
+def write_screen(lines: List[str], term_mode: str, max_cols: int,
+                 trailing_prompt: Optional[str] = None,
+                 clear_delay: float = 0.0) -> None:
+    """Write a complete screen frame in one buffered flush, stripping trailing spaces.
+
+    On a real Kaypro (Z80 + ADM-3A), clearing video RAM on Ctrl-Z (0x1A) can take
+    100-200ms; draining the UART after Ctrl-Z and sleeping before sending row 1
+    prevents leading characters on line 1 from being dropped over serial.
+    """
+    clr = clear_sequence(term_mode)
+    if clr and term_mode == "kaypro" and clear_delay > 0:
+        sys.stdout.write(clr)
+        sys.stdout.flush()
+        _drain_stdout()
+        time.sleep(clear_delay)
+        clr = ""
+
+    parts: List[str] = []
+    if clr:
+        parts.append(clr)
+
+    cleaned = [line[:max_cols].rstrip() for line in lines]
+    if trailing_prompt is not None:
+        parts.append("\n".join(cleaned))
+        if cleaned:
+            parts.append("\n")
+        parts.append(trailing_prompt[:max_cols])
+    else:
+        parts.append("\n".join(cleaned) + "\n")
+
+    sys.stdout.write("".join(parts))
+    sys.stdout.flush()
+
+
+def normalize_key(text: str) -> str:
+    """Normalize a card name or query for cache keys and offline matching."""
+    ascii_text = to_ascii(text).lower()
+    return re.sub(r"[^a-z0-9]+", " ", ascii_text).strip()
+
+
+# ---------------------------------------------------------------------------
+# Persistent HTTP Client (Keep-Alive + Gzip + Lazy TLS for RPi0 speed)
+# ---------------------------------------------------------------------------
+
+class ScryfallError(Exception):
+    """Error raised for Scryfall API or network failures."""
+
+    def __init__(self, message: str, status: int = 0, code: str = "",
+                 error_type: str = "", network: bool = False):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.error_type = error_type
+        self.network = network
+
+
+class ScryfallClient:
+    """Stdlib HTTPS client with connection pooling, gzip, and polite rate limiting.
+
+    Imports `http.client`, `ssl`, and `gzip` lazily so offline / cached lookups
+    on a Raspberry Pi Zero avoid TLS module startup overhead.
+    """
+
+    def __init__(self, timeout: float = 12.0):
+        self.timeout = timeout
+        self._conns: Dict[Tuple[str, str, int], Any] = {}
+        self._ssl_ctx: Any = None
+        self._last_api_req: float = 0.0
+
+    def _get_conn(self, scheme: str, host: str, port: int) -> Any:
+        key = (scheme, host, port)
+        conn = self._conns.get(key)
+        if conn is not None:
+            return conn
+        import http.client
+        if scheme == "https":
+            if self._ssl_ctx is None:
+                import ssl
+                self._ssl_ctx = ssl.create_default_context()
+            conn = http.client.HTTPSConnection(
+                host, port, timeout=self.timeout, context=self._ssl_ctx
+            )
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
+        self._conns[key] = conn
+        return conn
+
+    def _drop_conn(self, scheme: str, host: str, port: int) -> None:
+        key = (scheme, host, port)
+        conn = self._conns.pop(key, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        for conn in list(self._conns.values()):
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._conns.clear()
+
+    def _throttle_if_api(self, host: str) -> None:
+        if host == SCRYFALL_API_HOST:
+            now = time.monotonic()
+            wait = MIN_API_INTERVAL - (now - self._last_api_req)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_api_req = time.monotonic()
+
+    def fetch_bytes(self, url: str, accept: str = "*/*",
+                    allow_gzip: bool = False, _redirects: int = 4) -> Tuple[int, bytes, Dict[str, str]]:
+        import http.client
+
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme or "https"
+        host = parsed.hostname or SCRYFALL_API_HOST
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": accept,
+            "Connection": "keep-alive",
+        }
+        if allow_gzip:
+            headers["Accept-Encoding"] = "gzip"
+
+        last_err: Optional[Exception] = None
+        for attempt in range(2):
+            self._throttle_if_api(host)
+            conn = self._get_conn(scheme, host, port)
+            try:
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                body = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                status = resp.status
+                if resp_headers.get("connection", "").lower() == "close":
+                    self._drop_conn(scheme, host, port)
+                break
+            except (http.client.HTTPException, OSError) as exc:
+                self._drop_conn(scheme, host, port)
+                last_err = exc
+                if attempt == 0:
+                    continue
+                raise ScryfallError(f"Network error: {exc}", network=True) from exc
+        else:
+            raise ScryfallError(f"Network error: {last_err}", network=True)
+
+        if status in (301, 302, 303, 307, 308) and "location" in resp_headers and _redirects > 0:
+            next_url = urllib.parse.urljoin(url, resp_headers["location"])
+            return self.fetch_bytes(next_url, accept=accept, allow_gzip=allow_gzip,
+                                    _redirects=_redirects - 1)
+
+        if resp_headers.get("content-encoding", "").lower() == "gzip" and body:
+            import gzip
+            body = gzip.decompress(body)
+
+        return status, body, resp_headers
+
+    def fetch_json(self, path_or_url: str) -> Dict[str, Any]:
+        url = (
+            path_or_url
+            if path_or_url.startswith(("http://", "https://"))
+            else f"https://{SCRYFALL_API_HOST}{path_or_url}"
+        )
+        status, body, _ = self.fetch_bytes(
+            url, accept="application/json", allow_gzip=True
+        )
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except Exception as exc:
+            raise ScryfallError(
+                f"Invalid JSON response (HTTP {status})", status=status
+            ) from exc
+
+        if status >= 400 or data.get("object") == "error":
+            details = data.get("details") or f"HTTP {status}"
+            raise ScryfallError(
+                to_ascii(str(details)),
+                status=status,
+                code=str(data.get("code", "")),
+                error_type=str(data.get("type", "")),
+            )
+        return data
+
+    def named_fuzzy(self, query: str) -> Dict[str, Any]:
+        q = urllib.parse.quote(query, safe="")
+        return self.fetch_json(f"/cards/named?fuzzy={q}")
+
+    def random_card(self, query: Optional[str] = None) -> Dict[str, Any]:
+        if query:
+            q = urllib.parse.quote(query, safe="")
+            return self.fetch_json(f"/cards/random?q={q}")
+        return self.fetch_json("/cards/random")
+
+    def search_cards(self, query: str, page: int = 1) -> Dict[str, Any]:
+        q = urllib.parse.quote(query, safe="")
+        return self.fetch_json(f"/cards/search?q={q}&page={page}")
+
+    def fetch_rulings(self, card: Dict[str, Any]) -> List[Dict[str, Any]]:
+        rulings_uri = card.get("rulings_uri")
+        if not rulings_uri:
+            return []
+        data = self.fetch_json(rulings_uri)
+        return list(data.get("data", []))
+
+
+# ---------------------------------------------------------------------------
+# Local Disk Cache (JSON + Pre-Rendered ASCII Art + Offline Index)
+# ---------------------------------------------------------------------------
+
+class CardCache:
+    """Lightweight disk cache for cards, rulings, and pre-rendered ASCII art."""
+
+    def __init__(self, root: Optional[Path] = None, ttl: int = CACHE_TTL_SECONDS):
+        if root is None:
+            env_dir = os.environ.get("KAYPRO_MTG_CACHE")
+            if env_dir:
+                root = Path(env_dir)
+            else:
+                xdg = os.environ.get("XDG_CACHE_HOME")
+                base = Path(xdg) if xdg else (Path.home() / ".cache")
+                root = base / "kaypro-mtg"
+        self.root = root
+        self.ttl = ttl
+        self.cards_dir = self.root / "cards"
+        self.queries_dir = self.root / "queries"
+        self.art_dir = self.root / "art"
+        self.rulings_dir = self.root / "rulings"
+        self.index_path = self.root / "index.json"
+
+    def _ensure_dirs(self) -> None:
+        for d in (self.cards_dir, self.queries_dir, self.art_dir, self.rulings_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _hash(text: str) -> str:
+        return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+    def _read_json(self, path: Path) -> Optional[Dict[str, Any]]:
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def _write_json(self, path: Path, payload: Any) -> None:
+        try:
+            self._ensure_dirs()
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            with tmp.open("w", encoding="utf-8") as f:
+                json.dump(payload, f, separators=(",", ":"))
+            tmp.replace(path)
+        except Exception:
+            pass
+
+    def _is_fresh(self, path: Path) -> bool:
+        try:
+            age = time.time() - path.stat().st_mtime
+            return age <= self.ttl
+        except OSError:
+            return False
+
+    def get_card_by_id(self, card_id: str, allow_stale: bool = False) -> Optional[Dict[str, Any]]:
+        path = self.cards_dir / f"{card_id}.json"
+        if not path.exists():
+            return None
+        if not allow_stale and not self._is_fresh(path):
+            return None
+        return self._read_json(path)
+
+    def get_card_by_query(self, query: str, allow_stale: bool = False) -> Optional[Dict[str, Any]]:
+        qkey = normalize_key(query)
+        if not qkey:
+            return None
+        qpath = self.queries_dir / f"{self._hash(qkey)}.json"
+        if qpath.exists() and (allow_stale or self._is_fresh(qpath)):
+            meta = self._read_json(qpath)
+            if meta and meta.get("id"):
+                card = self.get_card_by_id(meta["id"], allow_stale=allow_stale)
+                if card is not None:
+                    return card
+
+        if allow_stale:
+            # Offline fallback: substring match against cached index
+            matches = self.search_offline(query)
+            if len(matches) == 1:
+                return matches[0]
+            # Exact normalized name match wins even if substrings also match
+            for card in matches:
+                if normalize_key(card.get("name", "")) == qkey:
+                    return card
+        return None
+
+    def put_card(self, card: Dict[str, Any], query: Optional[str] = None) -> None:
+        card_id = card.get("id")
+        if not card_id:
+            return
+        self._write_json(self.cards_dir / f"{card_id}.json", card)
+
+        card_name = card.get("name", "")
+        names_to_index = [card_name]
+        for face in card.get("card_faces") or []:
+            if face.get("name"):
+                names_to_index.append(face["name"])
+
+        if query:
+            qkey = normalize_key(query)
+            if qkey:
+                self._write_json(
+                    self.queries_dir / f"{self._hash(qkey)}.json",
+                    {"id": card_id, "name": card_name},
+                )
+
+        for nm in names_to_index:
+            nkey = normalize_key(nm)
+            if nkey:
+                self._write_json(
+                    self.queries_dir / f"{self._hash(nkey)}.json",
+                    {"id": card_id, "name": card_name},
+                )
+
+        index = self._read_json(self.index_path) or {}
+        changed = False
+        for nm in names_to_index:
+            nkey = normalize_key(nm)
+            if nkey and index.get(nkey) != card_id:
+                index[nkey] = card_id
+                changed = True
+        if changed:
+            self._write_json(self.index_path, index)
+
+    def search_offline(self, query: str) -> List[Dict[str, Any]]:
+        """Search locally cached cards by name substring or token match."""
+        qkey = normalize_key(query)
+        if not qkey:
+            return []
+        index = self._read_json(self.index_path) or {}
+        tokens = qkey.split()
+        seen_ids: set = set()
+        exact: List[Dict[str, Any]] = []
+        partial: List[Dict[str, Any]] = []
+
+        for name_key, card_id in index.items():
+            if card_id in seen_ids:
+                continue
+            if name_key == qkey:
+                card = self.get_card_by_id(card_id, allow_stale=True)
+                if card:
+                    seen_ids.add(card_id)
+                    exact.append(card)
+            elif all(tok in name_key for tok in tokens):
+                card = self.get_card_by_id(card_id, allow_stale=True)
+                if card:
+                    seen_ids.add(card_id)
+                    partial.append(card)
+
+        partial.sort(key=lambda c: c.get("name", ""))
+        return exact + partial
+
+    def list_all_cached(self) -> List[Dict[str, Any]]:
+        cards: List[Dict[str, Any]] = []
+        if not self.cards_dir.exists():
+            return cards
+        for p in sorted(self.cards_dir.glob("*.json")):
+            c = self._read_json(p)
+            if c:
+                cards.append(c)
+        cards.sort(key=lambda c: c.get("name", ""))
+        return cards
+
+    def get_rulings(self, card_id: str, allow_stale: bool = False) -> Optional[List[Dict[str, Any]]]:
+        path = self.rulings_dir / f"{card_id}.json"
+        if not path.exists():
+            return None
+        if not allow_stale and not self._is_fresh(path):
+            return None
+        data = self._read_json(path)
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            return data["data"]
+        return None
+
+    def put_rulings(self, card_id: str, rulings: List[Dict[str, Any]]) -> None:
+        self._write_json(self.rulings_dir / f"{card_id}.json", {"data": rulings})
+
+    def _art_path(self, img_url: str, renderer: str, width: int, height: int, invert: bool) -> Path:
+        key = self._hash(f"{img_url}|{renderer}|{width}x{height}|inv={int(invert)}")
+        return self.art_dir / f"{key}.txt"
+
+    def get_art(self, img_url: str, renderer: str, width: int, height: int,
+                invert: bool) -> Optional[List[str]]:
+        path = self._art_path(img_url, renderer, width, height, invert)
+        if not path.exists():
+            return None
+        try:
+            lines = path.read_text(encoding="ascii", errors="ignore").splitlines()
+            return pad_art(lines, width, height)
+        except Exception:
+            return None
+
+    def put_art(self, img_url: str, renderer: str, width: int, height: int,
+                invert: bool, lines: List[str]) -> None:
+        try:
+            self._ensure_dirs()
+            path = self._art_path(img_url, renderer, width, height, invert)
+            path.write_text("\n".join(lines) + "\n", encoding="ascii", errors="ignore")
+        except Exception:
+            pass
+
+    def stats(self) -> Dict[str, Any]:
+        cards = len(list(self.cards_dir.glob("*.json"))) if self.cards_dir.exists() else 0
+        art = len(list(self.art_dir.glob("*.txt"))) if self.art_dir.exists() else 0
+        rulings = len(list(self.rulings_dir.glob("*.json"))) if self.rulings_dir.exists() else 0
+        total_bytes = 0
+        if self.root.exists():
+            for p in self.root.rglob("*"):
+                if p.is_file():
+                    try:
+                        total_bytes += p.stat().st_size
+                    except OSError:
+                        pass
+        return {
+            "path": str(self.root),
+            "cards": cards,
+            "art": art,
+            "rulings": rulings,
+            "bytes": total_bytes,
+        }
+
+    def clear(self) -> None:
+        if self.root.exists():
+            shutil.rmtree(self.root, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# ASCII Art Rendering (chafa primary + Pillow fallback + CRT placeholder)
+# ---------------------------------------------------------------------------
+
+def pad_art(lines: List[str], width: int, height: int) -> List[str]:
+    """Normalize ASCII art to exact width x height strict 7-bit ASCII lines."""
+    out: List[str] = []
+    for raw in lines[:height]:
+        clean = to_ascii(strip_ansi(raw)).replace("\n", "")
+        out.append(clean.ljust(width)[:width])
+    while len(out) < height:
+        out.append(" " * width)
+    return out
+
+
+def placeholder_art(width: int, height: int, label: str = "NO ART") -> List[str]:
+    """Draw a neat 7-bit ASCII box when art is unavailable."""
+    if width < 4 or height < 3:
+        return [" " * width] * height
+    border = "+" + "-" * (width - 2) + "+"
+    empty = "|" + " " * (width - 2) + "|"
+    lines = [border] + [empty] * (height - 2) + [border]
+    mid = height // 2
+    tag = f"[ {to_ascii(label)} ]"[: max(0, width - 2)]
+    lines[mid] = "|" + tag.center(width - 2) + "|"
+    return lines
+
+
+def detect_renderer(requested: str) -> str:
+    """Resolve 'auto' to the fastest available renderer on this machine."""
+    if requested != "auto":
+        return requested
+    if shutil.which("chafa"):
+        return "chafa"
+    try:
+        import PIL  # noqa: F401
+        return "pil"
+    except ImportError:
+        return "none"
+
+
+def render_art_chafa(img_bytes: bytes, width: int, height: int,
+                     invert: bool = False) -> Optional[List[str]]:
+    """Render image bytes to strict 7-bit ASCII via chafa."""
+    cmd = [
+        "chafa",
+        "-f", "symbols",
+        "-c", "none",
+        "--symbols", "ascii",
+        f"--size={width}x{height}",
+    ]
+    if invert:
+        cmd.append("--invert")
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=img_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    raw = proc.stdout.decode("ascii", errors="ignore").splitlines()
+    return pad_art(raw, width, height)
+
+
+def render_art_pil(img_bytes: bytes, width: int, height: int,
+                   invert: bool = False) -> Optional[List[str]]:
+    """Pure-Python + Pillow fallback renderer tuned for monochrome phosphor CRTs."""
+    try:
+        import io
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+
+    try:
+        img = Image.open(io.BytesIO(img_bytes)).convert("L")
+        # Boost contrast so dark fantasy art stays legible on monochrome CRT
+        img = ImageOps.autocontrast(img, cutoff=2)
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+        img = img.resize((width, height), resample)
+        pixels = img.tobytes()
+    except Exception:
+        return None
+
+    ramp = ASCII_RAMP[::-1] if invert else ASCII_RAMP
+    scale = (len(ramp) - 1) / 255.0
+    lines: List[str] = []
+    for row in range(height):
+        start = row * width
+        row_chars = [ramp[int(p * scale)] for p in pixels[start : start + width]]
+        lines.append("".join(row_chars))
+    return pad_art(lines, width, height)
+
+
+def get_card_art(img_url: str, width: int, height: int, renderer: str,
+                 invert: bool, client: ScryfallClient, cache: Optional[CardCache],
+                 offline: bool = False, refresh: bool = False) -> List[str]:
+    """Fetch (or load cached) and render card art for the Kaypro pane."""
+    if not img_url:
+        return placeholder_art(width, height, "NO ART")
+
+    resolved = detect_renderer(renderer)
+    if resolved == "none":
+        return placeholder_art(width, height, "INSTALL CHAFA")
+
+    if cache and not refresh:
+        cached = cache.get_art(img_url, resolved, width, height, invert)
+        if cached is not None:
+            return cached
+
+    if offline:
+        return placeholder_art(width, height, "ART NOT CACHED")
+
+    try:
+        status, img_bytes, _ = client.fetch_bytes(img_url, accept="image/*")
+        if status >= 400 or not img_bytes:
+            return placeholder_art(width, height, f"IMG HTTP {status}")
+    except ScryfallError:
+        return placeholder_art(width, height, "ART OFFLINE")
+
+    lines: Optional[List[str]] = None
+    if resolved == "chafa":
+        lines = render_art_chafa(img_bytes, width, height, invert=invert)
+        if lines is None:
+            lines = render_art_pil(img_bytes, width, height, invert=invert)
+    elif resolved == "pil":
+        lines = render_art_pil(img_bytes, width, height, invert=invert)
+
+    if lines is None:
+        return placeholder_art(width, height, "RENDER FAILED")
+
+    if cache:
+        cache.put_art(img_url, resolved, width, height, invert, lines)
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Card Model & Multi-Face Normalization
+# ---------------------------------------------------------------------------
+
+def extract_faces(card: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Normalize single-faced, split/adventure, and double-faced cards.
+
+    - True DFCs (each face has its own `image_uris`) return 2 flippable faces.
+    - Shared-image multi-face cards (Split, Adventure, Flip) combine both halves
+      into face 0 so the entire card is visible immediately, while still keeping
+      both raw faces accessible if needed.
+    """
+    raw_faces = card.get("card_faces")
+    if not raw_faces:
+        return [card]
+
+    has_separate_art = any("image_uris" in f for f in raw_faces) and "image_uris" not in card
+    if has_separate_art:
+        return list(raw_faces)
+
+    # Shared-image multi-face card (Split, Adventure, Flip, Aftermath, etc.)
+    primary = raw_faces[0]
+    combined_oracle_parts: List[str] = []
+    if primary.get("oracle_text"):
+        combined_oracle_parts.append(primary["oracle_text"])
+    for extra in raw_faces[1:]:
+        hdr = f"{extra.get('name', '')} {extra.get('mana_cost', '')}".strip()
+        extra_type = extra.get("type_line", "")
+        block = [f"// {hdr}"]
+        if extra_type:
+            block.append(extra_type)
+        if extra.get("oracle_text"):
+            block.append(extra["oracle_text"])
+        if "power" in extra and "toughness" in extra:
+            block.append(f"P/T: {extra['power']}/{extra['toughness']}")
+        combined_oracle_parts.append("\n".join(block))
+
+    merged = dict(primary)
+    merged["image_uris"] = card.get("image_uris") or primary.get("image_uris") or {}
+    merged["oracle_text"] = "\n\n".join(combined_oracle_parts)
+    if not merged.get("flavor_text"):
+        merged["flavor_text"] = card.get("flavor_text", "")
+    # Preserve card-level name if split card has distinct halves
+    if len(raw_faces) > 1 and not primary.get("mana_cost") and card.get("mana_cost"):
+        merged["mana_cost"] = card["mana_cost"]
+    return [merged]
+
+
+def format_stats(face: Dict[str, Any]) -> str:
+    """Return P/T, Loyalty, Defense, or Vanguard modifiers as 7-bit ASCII."""
+    parts: List[str] = []
+    if "power" in face and "toughness" in face:
+        parts.append(f"{face['power']}/{face['toughness']}")
+    if "loyalty" in face:
+        parts.append(f"Loyalty: {face['loyalty']}")
+    if "defense" in face:
+        parts.append(f"Defense: {face['defense']}")
+    if "hand_modifier" in face or "life_modifier" in face:
+        hm = face.get("hand_modifier", "0")
+        lm = face.get("life_modifier", "0")
+        parts.append(f"Hand {hm} / Life {lm}")
+    return to_ascii("  ".join(parts))
+
+
+def format_price_compact(card: Dict[str, Any]) -> str:
+    prices = card.get("prices") or {}
+    usd = prices.get("usd")
+    usd_foil = prices.get("usd_foil")
+    if usd and usd_foil:
+        return f"${usd}/${usd_foil}F"
+    if usd:
+        return f"${usd}"
+    if usd_foil:
+        return f"${usd_foil}F"
+    eur = prices.get("eur")
+    if eur:
+        return f"E{eur}"
+    return "N/A"
+
+
+def format_meta_lines(card: Dict[str, Any], face_idx: int,
+                      faces: List[Dict[str, Any]], width: int) -> Tuple[str, str]:
+    """Build the 2 compact metadata rows that sit beneath the ASCII art."""
+    set_code = to_ascii(str(card.get("set", "???"))).upper()
+    cnum = to_ascii(str(card.get("collector_number", "")))
+    rar = RARITY_TAG.get(str(card.get("rarity", "")).lower(), "?")
+    price = format_price_compact(card)
+
+    left_tag = f"{set_code} #{cnum} [{rar}]" if cnum else f"{set_code} [{rar}]"
+    gap = width - len(left_tag) - len(price)
+    if gap >= 1:
+        line1 = f"{left_tag}{' ' * gap}{price}"
+    else:
+        line1 = f"{left_tag} {price}"[:width]
+
+    if len(faces) > 1:
+        other_idx = (face_idx + 1) % len(faces)
+        other_name = to_ascii(faces[other_idx].get("name", "Back"))
+        line2 = f"[{face_idx + 1}/{len(faces)}] F:{other_name}"[:width]
+    else:
+        artist = to_ascii(str(card.get("artist") or faces[face_idx].get("artist") or ""))
+        year = to_ascii(str(card.get("released_at", ""))[:4])
+        if artist and year:
+            line2 = f"Art: {artist} ({year})"
+        elif artist:
+            line2 = f"Art: {artist}"
+        else:
+            line2 = to_ascii(str(card.get("set_name", "")))
+        line2 = line2[:width]
+
+    return line1.ljust(width)[:width], line2.ljust(width)[:width]
+
+
+# ---------------------------------------------------------------------------
+# Hand-Crafted 7-Bit ASCII Emblems & Commander Telemetry (Kaypro CRT Native)
+# ---------------------------------------------------------------------------
+
+MONO_EMBLEMS: Dict[str, Tuple[str, List[str]]] = {
+    "W": (
+        "WHITE",
+        [
+            "       |       ",
+            "  \\    |    /  ",
+            "   \\  ###  /   ",
+            "--  ##   ##  --",
+            "--- ##   ## ---",
+            "--  ##   ##  --",
+            "   /  ###  \\   ",
+            "  /    |    \\  ",
+            "       |       ",
+        ],
+    ),
+    "U": (
+        "BLUE",
+        [
+            "       ^       ",
+            "      / \\      ",
+            "     /   \\     ",
+            "    /  .  \\    ",
+            "   /  / \\  \\   ",
+            "  |  |   #  |  ",
+            "  |   \\ ##  |  ",
+            "   \\  ###  /   ",
+            "    '-----'    ",
+        ],
+    ),
+    "B": (
+        "BLACK",
+        [
+            "   .-------.   ",
+            " .'         '. ",
+            "/  ###   ###  \\",
+            "|  ###   ###  |",
+            "|      ^      |",
+            " \\    / \\    / ",
+            "  '-._   _.-'  ",
+            "    | | | |    ",
+            "    '-'-'-'    ",
+        ],
+    ),
+    "R": (
+        "RED",
+        [
+            "       .       ",
+            "      / \\      ",
+            "     /   \\  .  ",
+            "   ./  /\\ \\/ \\ ",
+            "  /   /  \\    \\",
+            " |   | /\\ |   |",
+            " |   \\ \\/ /   |",
+            "  \\   '=='   / ",
+            "   '-.____.-'  ",
+        ],
+    ),
+    "G": (
+        "GREEN",
+        [
+            "   .-------.   ",
+            " .' ### ### '. ",
+            "/ ########### \\",
+            "| ########### |",
+            " \\ '#######' / ",
+            "  '-. | | .-'  ",
+            "      | |      ",
+            "     /   \\     ",
+            "   _/_____\\_   ",
+        ],
+    ),
+    "A": (
+        "ARTIFACT",
+        [
+            "    .--#--.    ",
+            "  ##  ___  ##  ",
+            " /  .'   '.  \\ ",
+            "## |  (#)  | ##",
+            "## |  (#)  | ##",
+            " \\  '.___.'  / ",
+            "  ##       ##  ",
+            "    '--#--'    ",
+            "     =====     ",
+        ],
+    ),
+    "C": (
+        "COLORLESS",
+        [
+            "       ^       ",
+            "      / \\      ",
+            "     / / \\     ",
+            "    / /   \\    ",
+            "   < (  *  ) > ",
+            "    \\ \\   /    ",
+            "     \\ \\ /     ",
+            "      \\ v      ",
+            "       v       ",
+        ],
+    ),
+    "L": (
+        "LAND",
+        [
+            "             /\\       ",
+            "    /\\      /  \\      ",
+            "   /  \\    / /\\ \\     ",
+            "  / /\\ \\  / /  \\ \\    ",
+            " / /  \\ \\/ /    \\ \\   ",
+            "/ /    \\  /      \\ \\  ",
+            "/_______\\/________\\ \\ ",
+            "~~~~~~~~~~~~~~~~~~~~~~",
+            "----------------------",
+        ],
+    ),
+}
+
+COLOR_COMBO_NAMES: Dict[str, str] = {
+    "WU": "AZORIUS",
+    "UB": "DIMIR",
+    "BR": "RAKDOS",
+    "RG": "GRUUL",
+    "GW": "SELESNYA",
+    "WB": "ORZHOV",
+    "UR": "IZZET",
+    "BG": "GOLGARI",
+    "RW": "BOROS",
+    "GU": "SIMIC",
+    "WUB": "ESPER",
+    "UBR": "GRIXIS",
+    "BRG": "JUND",
+    "RGW": "NAYA",
+    "GWU": "BANT",
+    "WBG": "ABZAN",
+    "URW": "JESKAI",
+    "BGU": "SULTAI",
+    "RWB": "MARDU",
+    "GUR": "TEMUR",
+    "WUBRG": "5-COLOR WUBRG",
+}
+
+WUBRG_ORDER = ("W", "U", "B", "R", "G")
+
+
+def canonical_wubrg(colors: List[str]) -> str:
+    s = {str(c).upper() for c in colors}
+    return "".join(c for c in WUBRG_ORDER if c in s)
+
+
+def combo_name_for(colors: List[str]) -> str:
+    cset = {str(c).upper() for c in colors if str(c).upper() in WUBRG_ORDER}
+    for key, name in COLOR_COMBO_NAMES.items():
+        if set(key) == cset:
+            return name
+    if len(cset) == 4:
+        return "4-COLOR"
+    return "MULTICOLOR"
+
+
+def render_wubrg_pentagram(colors: List[str]) -> List[str]:
+    """Render the authentic clockwise W-U-B-R-G color pie with active colors lit."""
+    active = {str(c).upper() for c in colors}
+    sym = {c: f"[{c}]" if c in active else "(.)" for c in WUBRG_ORDER}
+    return [
+        f"       {sym['W']}       ",
+        "     .-' '-.     ",
+        "   .'   |   '.   ",
+        f"{sym['G']}-----+-----{sym['U']}",
+        "  \\    /|\\    /  ",
+        "   \\  ==*==  /   ",
+        "    \\  \\|/  /    ",
+        f"   {sym['R']}-----{sym['B']}   ",
+        "    '-------'    ",
+    ]
+
+
+def is_commander_eligible(card: Dict[str, Any], face: Dict[str, Any]) -> bool:
+    tline = str(face.get("type_line") or card.get("type_line") or "").lower()
+    oracle = str(face.get("oracle_text") or card.get("oracle_text") or "").lower()
+    if "legendary" in tline and "creature" in tline:
+        return True
+    if "can be your commander" in oracle:
+        return True
+    return False
+
+
+def build_emblem_art(card: Dict[str, Any], face: Dict[str, Any]) -> Tuple[str, List[str]]:
+    """Choose the best crisp 7-bit ASCII emblem & label for a card face."""
+    tline = str(face.get("type_line") or card.get("type_line") or "")
+    colors = face.get("colors")
+    if colors is None:
+        colors = card.get("colors") or []
+    color_id = card.get("color_identity") or []
+    ordered_colors = [c for c in WUBRG_ORDER if c in set(colors)]
+    ordered_id = [c for c in WUBRG_ORDER if c in set(color_id)]
+
+    if "Land" in tline and not ordered_colors:
+        _, art = MONO_EMBLEMS["L"]
+        if ordered_id:
+            pips = "".join(f"{{{c}}}" for c in ordered_id)
+            label = f"LAND  {pips}"
+        else:
+            label = "COLORLESS LAND"
+        return label, art
+
+    if len(ordered_colors) >= 2:
+        pips = "".join(f"{{{c}}}" for c in ordered_colors)
+        cname = combo_name_for(ordered_colors)
+        label = cname if len(ordered_colors) == 5 else f"{cname} {pips}"
+        return label, render_wubrg_pentagram(ordered_colors)
+
+    if len(ordered_colors) == 1:
+        name, art = MONO_EMBLEMS[ordered_colors[0]]
+        return f" {name} ", art
+
+    if "Artifact" in tline:
+        name, art = MONO_EMBLEMS["A"]
+        return name, art
+
+    name, art = MONO_EMBLEMS["C"]
+    return name, art
+
+
+def build_badge_box(card: Dict[str, Any], width: int) -> List[str]:
+    """Build a 3-line framed status/prestige badge (Commander Staple, Game Changer, etc.)."""
+    inner = width - 2
+    rank = card.get("edhrec_rank")
+    rank_int = int(rank) if isinstance(rank, (int, float)) else None
+    rank_str = f"EDH #{rank_int:,}" if rank_int is not None else ""
+    reserved = bool(card.get("reserved"))
+    game_changer = bool(card.get("game_changer"))
+    cmd_legality = str((card.get("legalities") or {}).get("commander", "")).lower()
+
+    special = False
+    if game_changer:
+        special = True
+        left = "! EDH GAME CHANGER !"
+        right = rank_str
+    elif cmd_legality == "banned":
+        special = True
+        left = "!! BANNED IN EDH !!"
+        right = "RESERVED" if reserved else ""
+    elif reserved and rank_int is not None and rank_int <= 500:
+        special = True
+        left = "** RESERVED STAPLE **"
+        right = rank_str
+    elif reserved:
+        special = True
+        left = "*** RESERVED LIST ***"
+        right = rank_str
+    elif rank_int is not None and rank_int <= 100:
+        special = True
+        left = "*** EDH TOP 100 ***"
+        right = rank_str
+    elif rank_int is not None and rank_int <= 500:
+        special = True
+        left = "** COMMANDER STAPLE **"
+        right = rank_str
+    elif rank_int is not None and rank_int <= 1500:
+        left = "* EDH POPULAR *"
+        right = rank_str
+    elif rank_int is not None:
+        left = f"EDHREC Rank: #{rank_int:,}"
+        right = ""
+    else:
+        rar = to_ascii(str(card.get("rarity", "unknown"))).upper()
+        left = f"Rarity: {rar}"
+        right = ""
+
+    if right and len(left) + 1 + len(right) <= inner - 2:
+        gap = (inner - 2) - len(left) - len(right)
+        body = f" {left}{' ' * gap}{right} "
+    else:
+        combined = f"{left} {right}".strip()
+        body = combined.center(inner)[:inner]
+
+    border = "+" + ("=" if special else "-") * inner + "+"
+    return [border, f"|{body[:inner].ljust(inner)}|", border]
+
+
+def build_emblem_panel(card: Dict[str, Any], face_idx: int, width: int,
+                       height: int) -> List[str]:
+    """Compose the deterministic 38x21 Kaypro Emblem & Commander Telemetry panel."""
+    faces = extract_faces(card)
+    face_idx = face_idx % len(faces)
+    face = faces[face_idx]
+    inner = width - 2
+
+    label, emblem_art = build_emblem_art(card, face)
+    top_border = "+" + "=" * inner + "+"
+    badge_lines = build_badge_box(card, width)
+
+    lines: List[str] = [top_border]
+
+    # Reserve 8 rows below the emblem box (2 badge rows sharing top border + 6 telemetry/meta rows)
+    art_rows_avail = max(3, height - 11)
+    trimmed_art = emblem_art[:art_rows_avail]
+    pad_top = max(0, (art_rows_avail - len(trimmed_art)) // 2)
+    for _ in range(pad_top):
+        lines.append("|" + " " * inner + "|")
+    for art_ln in trimmed_art:
+        lines.append("|" + to_ascii(art_ln).center(inner)[:inner] + "|")
+    while len(lines) < 1 + art_rows_avail:
+        lines.append("|" + " " * inner + "|")
+
+    tag = f"[ {to_ascii(label).strip()} ]"
+    lines.append("|" + tag.center(inner)[:inner] + "|")
+
+    # Attach the prestige / Commander staple badge box seamlessly below the emblem frame
+    lines.extend(badge_lines)
+
+    # Telemetry row 1: Color identity, mana value, rarity / commander tag
+    cid_list = [c for c in WUBRG_ORDER if c in set(card.get("color_identity") or [])]
+    cid_str = "".join(f"{{{c}}}" for c in cid_list) if cid_list else "{C}"
+    cmc = card.get("cmc")
+    if isinstance(cmc, float) and cmc.is_integer():
+        mv_str = str(int(cmc))
+    elif cmc is not None:
+        mv_str = str(cmc)
+    else:
+        mv_str = "-"
+    cmd_tag = "[CMDR]" if is_commander_eligible(card, face) else str(card.get("rarity", "")).upper()[:8]
+    telem1 = f"ID:{cid_str}  MV:{mv_str}"
+    gap1 = width - len(telem1) - len(cmd_tag)
+    if gap1 >= 1:
+        lines.append(f"{telem1}{' ' * gap1}{cmd_tag}")
+    else:
+        lines.append(f"{telem1} {cmd_tag}"[:width])
+
+    # Telemetry row 2: Compact 4-format legality strip
+    legalities = card.get("legalities") or {}
+    st_map = {"legal": "OK", "banned": "BAN", "restricted": "RST", "not_legal": "--"}
+    pills = [
+        f"{lbl}:{st_map.get(str(legalities.get(key, 'not_legal')), '--')}"
+        for key, lbl in (("commander", "EDH"), ("modern", "MOD"), ("legacy", "LEG"), ("standard", "STD"))
+    ]
+    lines.append("  ".join(pills)[:width])
+
+    # Divider + Set/Price + Artist + DFC/Set footer (3 rows)
+    lines.append("-" * width)
+    meta1, meta2 = format_meta_lines(card, face_idx, faces, width)
+    lines.append(meta1)
+
+    if len(faces) > 1:
+        # Show artist on row 20 and flip cue on row 21
+        artist = to_ascii(str(card.get("artist") or face.get("artist") or ""))
+        year = to_ascii(str(card.get("released_at", ""))[:4])
+        art_line = f"Art: {artist} ({year})" if (artist and year) else (f"Art: {artist}" if artist else "")
+        lines.append(art_line[:width])
+        lines.append(meta2)
+    else:
+        lines.append(meta2)
+        if card.get("game_changer") and card.get("reserved"):
+            extra = "** ALSO ON RESERVED LIST **"
+        else:
+            set_name = to_ascii(str(card.get("set_name", "")))
+            extra = f"Set: {set_name}" if set_name else ""
+        lines.append(extra[:width])
+
+    while len(lines) < height:
+        lines.append("")
+    return [ln.ljust(width)[:width] for ln in lines[:height]]
+
+
+# ---------------------------------------------------------------------------
+# Layout & Pagination Engine (Strict 79x24 Kaypro Frame)
+# ---------------------------------------------------------------------------
+
+def wrap_paragraphs(text: str, width: int) -> List[str]:
+    """Wrap multi-paragraph text into strict 7-bit ASCII lines of <= width."""
+    clean = to_ascii(text)
+    if not clean:
+        return []
+    lines: List[str] = []
+    for para in clean.splitlines():
+        if not para.strip():
+            lines.append("")
+        else:
+            lines.extend(
+                textwrap.wrap(
+                    para,
+                    width=width,
+                    break_long_words=True,
+                    break_on_hyphens=True,
+                )
+            )
+    return lines
+
+
+def format_title_lines(name: str, cost: str, width: int) -> List[str]:
+    """Format Card Name + Mana Cost, right-aligning cost if both fit on 1 line."""
+    name_a = to_ascii(name).strip()
+    cost_a = to_ascii(cost).strip()
+    if cost_a and len(name_a) + 1 + len(cost_a) <= width:
+        gap = width - len(name_a) - len(cost_a)
+        return [f"{name_a}{' ' * gap}{cost_a}"]
+    combined = f"{name_a} {cost_a}".strip()
+    return textwrap.wrap(combined, width=width) or [""]
+
+
+def paginate_view(header: List[str], body: List[str], footer_left: str,
+                  width: int, height: int, page: int) -> Tuple[List[str], int, int]:
+    """Build a fixed-height pane with pinned header & footer and paginated body.
+
+    Returns (lines_of_exact_height, clamped_page_1based, total_pages).
+    """
+    # Reserve bottom rows for footer only if needed (footer text or multi-page)
+    def build(need_footer: bool) -> Tuple[int, int]:
+        footer_rows = 2 if need_footer else 0
+        avail = max(1, height - len(header) - footer_rows)
+        total = max(1, (len(body) + avail - 1) // avail)
+        return avail, total
+
+    avail, total_pages = build(bool(footer_left))
+    if total_pages > 1 and not footer_left:
+        avail, total_pages = build(True)
+        need_footer = True
+    else:
+        need_footer = bool(footer_left) or total_pages > 1
+
+    page = max(1, min(page, total_pages))
+    start = (page - 1) * avail
+    page_body = body[start : start + avail]
+
+    lines = list(header) + page_body
+    if need_footer:
+        while len(lines) < height - 2:
+            lines.append("")
+        lines.append("-" * width)
+        pg_tag = f"Pg {page}/{total_pages}" if total_pages > 1 else ""
+        left = to_ascii(footer_left)
+        if left and pg_tag:
+            gap = width - len(left) - len(pg_tag)
+            if gap >= 1:
+                lines.append(f"{left}{' ' * gap}{pg_tag}")
+            else:
+                lines.append(f"{left[:width - len(pg_tag) - 1]} {pg_tag}")
+        elif pg_tag:
+            lines.append(pg_tag.rjust(width))
+        else:
+            lines.append(left[:width])
+
+    while len(lines) < height:
+        lines.append("")
+    return [ln[:width] for ln in lines[:height]], page, total_pages
+
+
+def build_card_pane(card: Dict[str, Any], face_idx: int, width: int,
+                    height: int, page: int) -> Tuple[List[str], int, int]:
+    faces = extract_faces(card)
+    face_idx = face_idx % len(faces)
+    face = faces[face_idx]
+
+    header: List[str] = []
+    header.extend(format_title_lines(face.get("name", ""), face.get("mana_cost", ""), width))
+    type_line = to_ascii(face.get("type_line", ""))
+    if type_line:
+        header.extend(textwrap.wrap(type_line, width=width))
+    header.append("-" * width)
+
+    body = wrap_paragraphs(face.get("oracle_text", ""), width)
+    flavor = to_ascii(face.get("flavor_text", "")).strip()
+    if flavor:
+        if body:
+            body.append("")
+        flavor_lines = wrap_paragraphs(f'"{flavor}"', width)
+        body.extend(flavor_lines)
+
+    stats = format_stats(face)
+    if len(faces) > 1:
+        face_tag = f"[{face_idx + 1}/{len(faces)}]"
+        footer_left = f"{stats}  {face_tag}".strip()
+    else:
+        footer_left = stats
+
+    return paginate_view(header, body, footer_left, width, height, page)
+
+
+def build_rulings_pane(card: Dict[str, Any], rulings: List[Dict[str, Any]],
+                       width: int, height: int, page: int) -> Tuple[List[str], int, int]:
+    name = to_ascii(card.get("name", "Card"))
+    header = [f"RULINGS: {name}"[:width], "-" * width]
+    body: List[str] = []
+    if not rulings:
+        body.append("No official rulings for this card.")
+    else:
+        for idx, r in enumerate(rulings):
+            if idx > 0:
+                body.append("")
+            dt = to_ascii(str(r.get("published_at", "")))
+            comment = to_ascii(str(r.get("comment", "")))
+            prefix = f"{dt}: " if dt else "* "
+            body.extend(
+                textwrap.wrap(
+                    prefix + comment,
+                    width=width,
+                    subsequent_indent="  ",
+                )
+            )
+    return paginate_view(header, body, f"{len(rulings)} ruling(s)", width, height, page)
+
+
+def build_legal_pane(card: Dict[str, Any], width: int, height: int,
+                     page: int) -> Tuple[List[str], int, int]:
+    name = to_ascii(card.get("name", "Card"))
+    header = [f"DETAILS: {name}"[:width], "-" * width]
+
+    legalities = card.get("legalities") or {}
+    body: List[str] = []
+    status_short = {
+        "legal": "LEGAL",
+        "not_legal": "--",
+        "banned": "BAN",
+        "restricted": "RESTR",
+    }
+
+    # Two-column legality grid (fits nicely in 38 cols)
+    col_w = width // 2
+    for i in range(0, len(LEGALITY_FORMATS), 2):
+        row_parts: List[str] = []
+        for fmt_key, label in LEGALITY_FORMATS[i : i + 2]:
+            st = status_short.get(str(legalities.get(fmt_key, "not_legal")), "--")
+            cell = f"{label:4s}: {st:<6s}"
+            row_parts.append(cell.ljust(col_w))
+        body.append("".join(row_parts).rstrip())
+
+    body.append("-" * width)
+    prices = card.get("prices") or {}
+    usd = f"${prices['usd']}" if prices.get("usd") else "--"
+    foil = f"${prices['usd_foil']}" if prices.get("usd_foil") else "--"
+    eur = f"E{prices['eur']}" if prices.get("eur") else "--"
+    tix = f"{prices['tix']}" if prices.get("tix") else "--"
+    body.append(f"USD: {usd:<8s}  Foil: {foil}")
+    body.append(f"EUR: {eur:<8s}  MTGO: {tix} tix")
+    body.append("-" * width)
+
+    set_name = to_ascii(str(card.get("set_name", "")))
+    set_code = to_ascii(str(card.get("set", ""))).upper()
+    cnum = to_ascii(str(card.get("collector_number", "")))
+    body.extend(textwrap.wrap(f"Set: {set_name} ({set_code} #{cnum})", width=width))
+    if card.get("released_at"):
+        body.append(f"Released: {to_ascii(str(card['released_at']))}")
+    if card.get("artist"):
+        body.extend(textwrap.wrap(f"Artist: {to_ascii(str(card['artist']))}", width=width))
+    if isinstance(card.get("edhrec_rank"), (int, float)):
+        body.append(f"EDHREC Rank: #{int(card['edhrec_rank']):,}")
+    if card.get("game_changer"):
+        body.append("!! EDH GAME CHANGER !!")
+    if card.get("reserved"):
+        body.append("** RESERVED LIST **")
+
+    return paginate_view(header, body, "Legalities & Info", width, height, page)
+
+
+def build_menu_pane(style: str, invert: bool, party_delay: float,
+                    history_count: int, width: int, height: int) -> Tuple[List[str], int, int]:
+    """Build the [=] Junk Drawer menu pane for secondary tools and help."""
+    header = ["[===] MENU / JUNK DRAWER"[:width], "-" * width]
+    delay_s = f"{int(party_delay)}s" if float(party_delay).is_integer() else f"{party_delay:.1f}s"
+    inv_s = "inverted" if invert else "normal"
+    body = [
+        f" [A] Style      : {style}",
+        f" [I] Invert Art : {inv_s}",
+        f" [!] Party Mode : random ({delay_s})",
+        f" [H] History    : {history_count} card(s)",
+        " [W] Main Menu  : welcome screen",
+        " [?] Help       : keys & search",
+        "-" * width,
+        " [G] Lookup  [S] Search  [R] Rand",
+        " [U] Rulings [L] Legal   [F] Flip",
+        " [C] Card    [Q] Quit",
+    ]
+    return paginate_view(header, body, "Press key   [=]Close", width, height, 1)
+
+
+def compose_frame(card: Dict[str, Any], face_idx: int, view: str, page: int,
+                  art_lines: Optional[List[str]], rulings: List[Dict[str, Any]],
+                  cols: int, content_rows: int,
+                  style: str = "emblem",
+                  show_art: Optional[bool] = None,
+                  menu_state: Optional[Dict[str, Any]] = None) -> Tuple[List[str], int, int]:
+    """Compose the full 79-column screen frame (emblem, photo art, or full-width text)."""
+    if show_art is not None:
+        style = "photo" if show_art else "text"
+
+    faces = extract_faces(card)
+    face_idx = face_idx % len(faces)
+    mstate = menu_state or {}
+
+    def render_right(w: int, h: int) -> Tuple[List[str], int, int]:
+        if view == "rulings":
+            return build_rulings_pane(card, rulings, w, h, page)
+        if view == "legal":
+            return build_legal_pane(card, w, h, page)
+        if view == "menu":
+            return build_menu_pane(
+                style=str(mstate.get("style", style)),
+                invert=bool(mstate.get("invert", False)),
+                party_delay=float(mstate.get("party_delay", DEFAULT_PARTY_DELAY)),
+                history_count=int(mstate.get("history_count", 0)),
+                width=w,
+                height=h,
+            )
+        return build_card_pane(card, face_idx, w, h, page)
+
+    if style == "text" or cols < 60:
+        # Full-width text-only layout (instant on slow baud, great for long cards)
+        pane, cur_p, tot_p = render_right(cols, content_rows - 1)
+        m1, m2 = format_meta_lines(card, face_idx, faces, cols // 2)
+        meta_bar = f"{m1.strip()}  |  {m2.strip()}"[:cols]
+        return pane + [meta_bar], cur_p, tot_p
+
+    left_w = ART_WIDTH
+    right_w = cols - left_w - 3  # " | " divider
+    right_lines, cur_p, tot_p = render_right(right_w, content_rows)
+
+    if style == "photo":
+        art_h = max(1, content_rows - 2)
+        art = pad_art(art_lines or [], left_w, art_h)
+        meta1, meta2 = format_meta_lines(card, face_idx, faces, left_w)
+        left_col = art + [meta1, meta2]
+    else:
+        left_col = build_emblem_panel(card, face_idx, left_w, content_rows)
+
+    frame: List[str] = []
+    for i in range(content_rows):
+        left = left_col[i] if i < len(left_col) else " " * left_w
+        right = right_lines[i] if i < len(right_lines) else ""
+        frame.append(f"{left} | {right}".rstrip())
+    return frame, cur_p, tot_p
+
+
+def format_search_frame(title: str, cards: List[Dict[str, Any]], page: int,
+                        total_cards: int, cols: int, content_rows: int) -> Tuple[List[str], int, int]:
+    """Render a numbered 79-column search picker screen."""
+    per_page = max(1, content_rows - 2)
+    total_pages = max(1, (len(cards) + per_page - 1) // per_page)
+    page = max(1, min(page, total_pages))
+    start = (page - 1) * per_page
+    subset = cards[start : start + per_page]
+
+    hdr_right = f"({total_cards} found, Pg {page}/{total_pages})"
+    hdr_left = to_ascii(title)[: max(1, cols - len(hdr_right) - 1)]
+    gap = max(1, cols - len(hdr_left) - len(hdr_right))
+    lines = [
+        f"{hdr_left}{' ' * gap}{hdr_right}"[:cols],
+        "-" * cols,
+    ]
+
+    for idx, card in enumerate(subset, start=1):
+        name = to_ascii(card.get("name", ""))
+        cost = to_ascii(card.get("mana_cost") or (card.get("card_faces") or [{}])[0].get("mana_cost", ""))
+        tline = to_ascii(card.get("type_line", "")).split(" - ")[0]
+        price = format_price_compact(card)
+        num = f"{idx:2d}. "
+        # Allocate columns cleanly within 79 chars: num(4) + name(31) + cost(11) + type(22) + price(11)
+        if cols >= 75:
+            row = f"{num}{name[:30]:<30s} {cost[:10]:<10s} {tline[:20]:<20s} {price:>10s}"
+        else:
+            row = f"{num}{name[:cols - 16]:<{cols - 16}s} {cost[:10]:>10s}"
+        lines.append(row[:cols].rstrip())
+
+    while len(lines) < content_rows:
+        lines.append("")
+    return lines, page, total_pages
+
+
+# ---------------------------------------------------------------------------
+# High-Level Lookup Controller
+# ---------------------------------------------------------------------------
+
+class MTGApp:
+    """Orchestrates Scryfall queries, caching, rendering, and interactive TUI."""
+
+    STYLE_CYCLE = ("emblem", "photo", "text")
+
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+        self.cols = args.cols
+        self.rows = args.rows
+        self.term = args.term
+        self.clear_delay = args.clear_delay
+        self.party_delay = max(0.5, args.party_delay)
+        self.style = "text" if args.no_art else args.style
+        self.renderer = args.renderer
+        self.invert = args.invert
+        self.offline = args.offline
+        self.refresh = args.refresh
+        self.cache = None if args.no_cache else CardCache()
+        self.client = ScryfallClient(timeout=args.timeout)
+        self.status_note = ""
+
+    def close(self) -> None:
+        self.client.close()
+
+    def lookup_card(self, query: str) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Look up a card by fuzzy name.
+
+        Returns `(card, candidates)`:
+        - If exact/fuzzy match found: `(card, [])`
+        - If ambiguous (multiple matches): `(None, candidates)`
+        - Raises ScryfallError on hard error / not found.
+        """
+        self.status_note = ""
+        if self.cache and not self.refresh:
+            cached = self.cache.get_card_by_query(query, allow_stale=self.offline)
+            if cached is not None:
+                if self.offline:
+                    self.status_note = "[OFFLINE]"
+                return cached, []
+
+        if self.offline:
+            matches = self.cache.search_offline(query) if self.cache else []
+            if len(matches) == 1:
+                self.status_note = "[OFFLINE]"
+                return matches[0], []
+            if len(matches) > 1:
+                self.status_note = "[OFFLINE]"
+                return None, matches
+            raise ScryfallError(f"Offline: '{query}' not found in local cache.")
+
+        try:
+            card = self.client.named_fuzzy(query)
+            if self.cache:
+                self.cache.put_card(card, query=query)
+            return card, []
+        except ScryfallError as exc:
+            if exc.error_type == "ambiguous":
+                # Auto-fallback to Scryfall search so user can pick from matches
+                try:
+                    res = self.client.search_cards(query)
+                    data = list(res.get("data", []))
+                    if data:
+                        return None, data
+                except ScryfallError:
+                    pass
+            if exc.network and self.cache:
+                # Graceful offline fallback if Pi Zero lost Wi-Fi
+                stale = self.cache.get_card_by_query(query, allow_stale=True)
+                if stale is not None:
+                    self.status_note = "[OFFLINE CACHE]"
+                    return stale, []
+                matches = self.cache.search_offline(query)
+                if matches:
+                    self.status_note = "[OFFLINE CACHE]"
+                    return None, matches
+            raise
+
+    def search(self, query: str, page: int = 1) -> Tuple[List[Dict[str, Any]], int]:
+        self.status_note = ""
+        if self.offline:
+            matches = self.cache.search_offline(query) if self.cache else []
+            self.status_note = "[OFFLINE]"
+            return matches, len(matches)
+        try:
+            res = self.client.search_cards(query, page=page)
+            return list(res.get("data", [])), int(res.get("total_cards", 0))
+        except ScryfallError as exc:
+            if exc.network and self.cache:
+                matches = self.cache.search_offline(query)
+                if matches:
+                    self.status_note = "[OFFLINE CACHE]"
+                    return matches, len(matches)
+            raise
+
+    def random_card(self, query: Optional[str] = None) -> Dict[str, Any]:
+        self.status_note = ""
+        if self.offline:
+            import random
+            cached = self.cache.list_all_cached() if self.cache else []
+            if not cached:
+                raise ScryfallError("Offline: no cached cards available for random.")
+            self.status_note = "[OFFLINE]"
+            return random.choice(cached)
+        try:
+            card = self.client.random_card(query)
+        except ScryfallError as exc:
+            if exc.network and self.cache:
+                import random
+                cached = self.cache.list_all_cached()
+                if cached:
+                    self.status_note = "[OFFLINE CACHE]"
+                    return random.choice(cached)
+            raise
+        if self.cache:
+            self.cache.put_card(card)
+        return card
+
+    def get_rulings(self, card: Dict[str, Any]) -> List[Dict[str, Any]]:
+        card_id = card.get("id", "")
+        if self.cache and card_id and not self.refresh:
+            cached = self.cache.get_rulings(card_id, allow_stale=self.offline)
+            if cached is not None:
+                return cached
+        if self.offline:
+            return []
+        try:
+            rulings = self.client.fetch_rulings(card)
+            if self.cache and card_id:
+                self.cache.put_rulings(card_id, rulings)
+            return rulings
+        except ScryfallError:
+            if self.cache and card_id:
+                stale = self.cache.get_rulings(card_id, allow_stale=True)
+                if stale is not None:
+                    return stale
+            return []
+
+    def get_art_for_face(self, card: Dict[str, Any], face_idx: int,
+                         content_rows: int) -> Optional[List[str]]:
+        if self.style != "photo":
+            return None
+        faces = extract_faces(card)
+        face = faces[face_idx % len(faces)]
+        uris = face.get("image_uris") or card.get("image_uris") or {}
+        img_url = uris.get("art_crop") or uris.get("normal") or ""
+        art_h = max(1, content_rows - 2)
+        return get_card_art(
+            img_url=img_url,
+            width=ART_WIDTH,
+            height=art_h,
+            renderer=self.renderer,
+            invert=self.invert,
+            client=self.client,
+            cache=self.cache,
+            offline=self.offline,
+            refresh=self.refresh,
+        )
+
+    # ------------------------------------------------------------------
+    # One-Shot Mode
+    # ------------------------------------------------------------------
+
+    def run_oneshot_card(self, card: Dict[str, Any]) -> int:
+        content_rows = max(10, self.rows - 3)  # Leave room for shell prompt on 24-row CRT
+        faces = extract_faces(card)
+        face_idx = 1 if (self.args.back and len(faces) > 1) else 0
+        view = "rulings" if self.args.rulings else ("legal" if self.args.legal else "card")
+        rulings = self.get_rulings(card) if view == "rulings" else []
+        art = self.get_art_for_face(card, face_idx, content_rows)
+
+        frame, cur_p, tot_p = compose_frame(
+            card=card,
+            face_idx=face_idx,
+            view=view,
+            page=self.args.page,
+            art_lines=art,
+            rulings=rulings,
+            cols=self.cols,
+            content_rows=content_rows,
+            style=self.style,
+        )
+
+        hints: List[str] = []
+        if self.status_note:
+            hints.append(self.status_note)
+        if tot_p > 1:
+            hints.append(f"Page {cur_p}/{tot_p} (-p N)")
+        if len(faces) > 1:
+            hints.append("Flip (-b)")
+        if hints:
+            frame.append(f"-- {' | '.join(hints)} --"[: self.cols])
+
+        write_screen(frame, self.term, self.cols, clear_delay=self.clear_delay)
+        return 0
+
+    def run_oneshot_search(self, title: str, cards: List[Dict[str, Any]],
+                           total: int) -> int:
+        content_rows = max(10, self.rows - 3)
+        frame, _, _ = format_search_frame(
+            title, cards, self.args.page, total, self.cols, content_rows
+        )
+        frame.append("-- Tip: run `mtg -i` or `mtg <exact name>` to inspect a card --"[: self.cols])
+        write_screen(frame, self.term, self.cols, clear_delay=self.clear_delay)
+        return 0
+
+    # ------------------------------------------------------------------
+    # Interactive Kaypro Terminal Mode (Warm Python, Single-Key Nav)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _read_key() -> str:
+        """Read a single keypress in cbreak mode (falls back to line input)."""
+        if not sys.stdin.isatty():
+            line = sys.stdin.readline()
+            return line[0] if line else "q"
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            ch = sys.stdin.read(1)
+            return ch
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    def _prompt_line(self, label: str) -> Optional[str]:
+        """Prompt for a full line using native serial tty cooked mode."""
+        sys.stdout.write(f"\r{' ' * (self.cols - 1)}\r{label}")
+        sys.stdout.flush()
+        try:
+            val = input()
+            return val.strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+
+    @staticmethod
+    def _read_key_timeout(timeout: float) -> Optional[str]:
+        """Wait up to `timeout` seconds for a single keypress; return None on timeout."""
+        if not sys.stdin.isatty():
+            if timeout > 0:
+                time.sleep(timeout)
+            return None
+        import select
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            deadline = time.monotonic() + max(0.0, timeout)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                ready, _, _ = select.select([fd], [], [], remaining)
+                if ready:
+                    return sys.stdin.read(1)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    def run_party_mode(self, query: Optional[str] = None,
+                       remember_cb: Optional[Any] = None) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Attract / Party Mode: loop through random cards until any key is pressed.
+
+        Pressing Space skips immediately to the next card; any other key stops
+        Party Mode and returns `(last_displayed_card, key_pressed)`.
+        """
+        content_rows = max(10, self.rows - 2)
+        last_card: Optional[Dict[str, Any]] = None
+        delay_s = (
+            f"{int(self.party_delay)}s"
+            if float(self.party_delay).is_integer()
+            else f"{self.party_delay:.1f}s"
+        )
+        tag = f"PARTY ({to_ascii(query)[:18]}, {delay_s})" if query else f"PARTY MODE ({delay_s})"
+
+        while True:
+            try:
+                card = self.random_card(query)
+                last_card = card
+                if remember_cb is not None:
+                    remember_cb(card)
+            except ScryfallError as exc:
+                if last_card is None:
+                    raise
+                # Brief pause on transient error and try again (or stop on keypress)
+                ch = self._read_key_timeout(min(3.0, self.party_delay))
+                if ch is not None and ch != " ":
+                    return last_card, ch
+                continue
+
+            art = self.get_art_for_face(card, 0, content_rows) if self.style == "photo" else None
+            frame, _, _ = compose_frame(
+                card=card,
+                face_idx=0,
+                view="card",
+                page=1,
+                art_lines=art,
+                rulings=[],
+                cols=self.cols,
+                content_rows=content_rows,
+                style=self.style,
+            )
+            note = f" {self.status_note}" if self.status_note else ""
+            bar = f"*** {tag} ***{note}  [Space]Next  [Any Key]Stop"
+            write_screen(frame + [bar[: self.cols]], self.term, self.cols,
+                         trailing_prompt="", clear_delay=self.clear_delay)
+            _drain_stdout()
+
+            try:
+                ch = self._read_key_timeout(self.party_delay)
+            except KeyboardInterrupt:
+                return last_card, "\x03"
+
+            if ch is None or ch == " ":
+                continue
+            return last_card, ch
+
+    def _welcome_lines(self, content_rows: int) -> List[str]:
+        cstats = self.cache.stats() if self.cache else {"cards": 0, "bytes": 0}
+        kb = cstats["bytes"] // 1024
+        lines = [
+            "+" + "=" * (self.cols - 2) + "+",
+            "|" + f"KAYPRO MTG CARD LOOKUP  v{VERSION}".center(self.cols - 2) + "|",
+            "|" + "7-Bit ASCII Serial Terminal Edition (Scryfall)".center(self.cols - 2) + "|",
+            "+" + "=" * (self.cols - 2) + "+",
+            "",
+            "  KEYS:",
+            "    [G] or [/]  Look up card by name (fuzzy match)",
+            "    [S]         Scryfall search (e.g. c:r mv=1 t:instant)",
+            "    [R]         Random card       [!] Party Mode (random loop)",
+            "    [F]         Flip double-faced card",
+            "    [U] / [L]   Rulings / Legalities & Prices   [C] Back to Card",
+            "    [N] / [P]   Next / Previous page",
+            "    [=]         Menu / Junk Drawer (Style, Invert, History, Help)",
+            "    [A]         Cycle panel style: Emblem -> Photo Art -> Text-Only",
+            "    [H]         Recent card history   [?] Help   [Q] Quit",
+            "",
+            f"  TERM: {self.term:<8s}  SCREEN: {self.cols}x{self.rows}  STYLE: {self.style}",
+            f"  CACHE: {cstats['cards']} cards ({kb} KB)" + ("  [OFFLINE MODE]" if self.offline else ""),
+        ]
+        while len(lines) < content_rows:
+            lines.append("")
+        return lines[:content_rows]
+
+    def _help_lines(self, content_rows: int) -> List[str]:
+        lines = [
+            "KAYPRO MTG - HELP & SCRYFALL TIPS",
+            "-" * self.cols,
+            "  G or /   Fuzzy card lookup (e.g. 'bolt', 'jace mind')",
+            "  S        Full Scryfall syntax search:",
+            "             c:u t:instant mv<=2     (Blue instants MV 2 or less)",
+            "             o:\"draw a card\" f:pauper (Pauper card draw)",
+            "             set:lea r:rare          (Alpha rares)",
+            "  R        Random card",
+            "  !        Party Mode (auto-loops random cards until a key is pressed)",
+            "  = or M   Open/close [=] Menu junk drawer while viewing a card",
+            "  F        Flip double-faced card (shows back art & text)",
+            "  C / U / L  Switch between Card text, Rulings, and Legalities/Prices",
+            "  N / P    Next / previous page (Space / B also work)",
+            "  A / I    Cycle style (Emblem/Photo/Text) / Invert photo art",
+            "  H / W    Recent history picker / Return to main welcome screen",
+            "  Q        Quit",
+            "",
+            "  Press any key to return...",
+        ]
+        while len(lines) < content_rows:
+            lines.append("")
+        return lines[:content_rows]
+
+    def _pick_from_list(self, title: str, cards: List[Dict[str, Any]],
+                        total: int) -> Optional[Dict[str, Any]]:
+        content_rows = max(10, self.rows - 2)
+        page = 1
+        per_page = max(1, content_rows - 2)
+        while True:
+            frame, page, tot_p = format_search_frame(
+                title, cards, page, total, self.cols, content_rows
+            )
+            bar = "[1-9]Open [#]Number [N/P]Page [B]ack [Q]Quit"
+            write_screen(frame + ["-" * self.cols], self.term, self.cols,
+                         trailing_prompt=f"{bar} > ", clear_delay=self.clear_delay)
+            ch = self._read_key()
+            if not ch or ch in ("\x03", "\x04", "q", "Q", "b", "B", "\x1b"):
+                return None
+            if ch in ("n", "N", " "):
+                page = min(tot_p, page + 1)
+            elif ch in ("p", "P"):
+                page = max(1, page - 1)
+            elif ch.isdigit() and ch != "0":
+                idx = (page - 1) * per_page + (int(ch) - 1)
+                if 0 <= idx < len(cards):
+                    return cards[idx]
+            elif ch in ("#", "\r", "\n"):
+                raw = self._prompt_line("Card # on page: ")
+                if raw and raw.isdigit():
+                    idx = (page - 1) * per_page + (int(raw) - 1)
+                    if 0 <= idx < len(cards):
+                        return cards[idx]
+
+    def run_interactive(self, initial_card: Optional[Dict[str, Any]] = None,
+                        initial_list: Optional[Tuple[str, List[Dict[str, Any]], int]] = None) -> int:
+        content_rows = max(10, self.rows - 2)  # Row 23: keybar, Row 24: prompt
+        card = initial_card
+        face_idx = 1 if (card and self.args.back and len(extract_faces(card)) > 1) else 0
+        view = "rulings" if self.args.rulings else ("legal" if self.args.legal else "card")
+        page = self.args.page
+        rulings_cache: Dict[str, List[Dict[str, Any]]] = {}
+        art_mem_cache: Dict[Tuple[str, int, bool, bool], Optional[List[str]]] = {}
+        history: List[Dict[str, Any]] = []
+        message = ""
+
+        def remember(c: Dict[str, Any]) -> None:
+            cid = c.get("id")
+            history[:] = [h for h in history if h.get("id") != cid]
+            history.insert(0, c)
+            del history[25:]
+
+        if card:
+            remember(card)
+
+        if initial_list:
+            picked = self._pick_from_list(*initial_list)
+            if picked:
+                card = picked
+                face_idx = 0
+                view = "card"
+                page = 1
+                remember(card)
+
+        while True:
+            if card is None:
+                frame = self._welcome_lines(content_rows)
+                bar = "[G]Lookup [S]earch [R]and [!]Party [A]Style [?]Help [Q]uit"
+                cur_p, tot_p = 1, 1
+            else:
+                cid = card.get("id", card.get("name", ""))
+                rulings: List[Dict[str, Any]] = []
+                if view == "rulings":
+                    if cid not in rulings_cache:
+                        rulings_cache[cid] = self.get_rulings(card)
+                    rulings = rulings_cache[cid]
+
+                art: Optional[List[str]] = None
+                if self.style == "photo":
+                    art_key = (cid, face_idx, True, self.invert)
+                    if art_key not in art_mem_cache:
+                        art_mem_cache[art_key] = self.get_art_for_face(card, face_idx, content_rows)
+                    art = art_mem_cache[art_key]
+
+                menu_state = {
+                    "style": self.style,
+                    "invert": self.invert,
+                    "party_delay": self.party_delay,
+                    "history_count": len(history),
+                }
+                frame, cur_p, tot_p = compose_frame(
+                    card=card,
+                    face_idx=face_idx,
+                    view=view,
+                    page=page,
+                    art_lines=art,
+                    rulings=rulings,
+                    cols=self.cols,
+                    content_rows=content_rows,
+                    style=self.style,
+                    menu_state=menu_state,
+                )
+                page = cur_p
+                faces = extract_faces(card)
+                parts = ["[G]Card", "[S]rch"]
+                if len(faces) > 1:
+                    parts.append("[F]lip")
+                if view != "card":
+                    parts.append("[C]Card")
+                if view != "rulings":
+                    parts.append("[U]Rul")
+                if view != "legal":
+                    parts.append("[L]eg")
+                if tot_p > 1:
+                    parts.append("[N/P]Pg")
+                parts.append("[R]and")
+                parts.append("[=]Close" if view == "menu" else "[=]Menu")
+                parts.append("[Q]uit")
+                bar = " ".join(parts)
+
+            prompt_prefix = " ".join(x for x in (self.status_note, message) if x)
+            if prompt_prefix:
+                prompt = f"{prompt_prefix[:self.cols - 4]} > "
+            else:
+                prompt = "> "
+            message = ""
+
+            write_screen(frame + [bar[: self.cols]], self.term, self.cols,
+                         trailing_prompt=prompt, clear_delay=self.clear_delay)
+            ch = self._read_key()
+            if not ch or ch in ("\x03", "\x04", "q", "Q"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                return 0
+
+            low = ch.lower()
+            if low in ("=", "m") and card is not None:
+                view = "card" if view == "menu" else "menu"
+                page = 1
+            elif ch == "\x1b" and view == "menu":
+                view = "card"
+                page = 1
+            elif low == "w":
+                card = None
+                view = "card"
+                page = 1
+            elif ch == "!":
+                sys.stdout.write("\rStarting Party Mode...")
+                sys.stdout.flush()
+                try:
+                    last_card, stop_key = self.run_party_mode(remember_cb=remember)
+                    if last_card is not None:
+                        card, face_idx, view, page = last_card, 0, "card", 1
+                    if stop_key in ("\x03", "\x04"):
+                        sys.stdout.write("\n")
+                        sys.stdout.flush()
+                        return 0
+                    message = "Party stopped"
+                except ScryfallError as exc:
+                    message = f"Party err: {exc}"
+            elif low in ("g", "/", "\r", "\n"):
+                q = self._prompt_line("Card name: ")
+                if not q:
+                    continue
+                sys.stdout.write("\rLooking up...")
+                sys.stdout.flush()
+                try:
+                    found, cands = self.lookup_card(q)
+                    if found:
+                        card, face_idx, view, page = found, 0, "card", 1
+                        remember(card)
+                    elif cands:
+                        picked = self._pick_from_list(f"MATCHES: {q}", cands, len(cands))
+                        if picked:
+                            card, face_idx, view, page = picked, 0, "card", 1
+                            remember(card)
+                except ScryfallError as exc:
+                    message = f"Err: {exc}"
+            elif low == "s":
+                q = self._prompt_line("Scryfall search: ")
+                if not q:
+                    continue
+                sys.stdout.write("\rSearching...")
+                sys.stdout.flush()
+                try:
+                    results, total = self.search(q)
+                    if not results:
+                        message = "No matching cards."
+                    elif len(results) == 1:
+                        card, face_idx, view, page = results[0], 0, "card", 1
+                        remember(card)
+                    else:
+                        picked = self._pick_from_list(f"SEARCH: {q}", results, total)
+                        if picked:
+                            card, face_idx, view, page = picked, 0, "card", 1
+                            remember(card)
+                except ScryfallError as exc:
+                    message = f"Err: {exc}"
+            elif low == "r":
+                sys.stdout.write("\rDrawing random card...")
+                sys.stdout.flush()
+                try:
+                    card = self.random_card()
+                    face_idx, view, page = 0, "card", 1
+                    remember(card)
+                except ScryfallError as exc:
+                    message = f"Err: {exc}"
+            elif low == "f" and card is not None:
+                faces = extract_faces(card)
+                if len(faces) > 1:
+                    face_idx = (face_idx + 1) % len(faces)
+                    page = 1
+                else:
+                    message = "Single-faced card."
+            elif low == "c" and card is not None:
+                view, page = "card", 1
+            elif low == "u" and card is not None:
+                view, page = "rulings", 1
+            elif low == "l" and card is not None:
+                view, page = "legal", 1
+            elif low in ("n", " ") and card is not None:
+                if page < tot_p:
+                    page += 1
+            elif low in ("p", "b") and card is not None:
+                if page > 1:
+                    page -= 1
+            elif low == "a":
+                idx = self.STYLE_CYCLE.index(self.style) if self.style in self.STYLE_CYCLE else 0
+                self.style = self.STYLE_CYCLE[(idx + 1) % len(self.STYLE_CYCLE)]
+                if view == "menu":
+                    view = "card"
+                page = 1
+                message = f"Style: {self.style}"
+            elif low == "i":
+                self.invert = not self.invert
+                art_mem_cache.clear()
+                if view == "menu" and self.style == "photo":
+                    view = "card"
+                message = "Inverted photo art" if self.invert else "Normal photo art"
+            elif low == "h":
+                if not history:
+                    message = "No history yet."
+                else:
+                    picked = self._pick_from_list("RECENT HISTORY", history, len(history))
+                    if picked:
+                        card, face_idx, view, page = picked, 0, "card", 1
+            elif low == "?":
+                help_frame = self._help_lines(content_rows)
+                write_screen(help_frame + ["-" * self.cols], self.term, self.cols,
+                             trailing_prompt="> ", clear_delay=self.clear_delay)
+                self._read_key()
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    default_term = os.environ.get("KAYPRO_MTG_TERM", "kaypro")
+    default_style = os.environ.get("KAYPRO_MTG_STYLE", "emblem")
+    try:
+        default_delay = float(os.environ.get("KAYPRO_MTG_CLEAR_DELAY", str(DEFAULT_KAYPRO_CLEAR_DELAY)))
+    except ValueError:
+        default_delay = DEFAULT_KAYPRO_CLEAR_DELAY
+    try:
+        default_party_delay = float(os.environ.get("KAYPRO_MTG_PARTY_DELAY", str(DEFAULT_PARTY_DELAY)))
+    except ValueError:
+        default_party_delay = DEFAULT_PARTY_DELAY
+    p = argparse.ArgumentParser(
+        prog="mtg",
+        description="Retro MTG card lookup for Kaypro + Raspberry Pi Zero serial terminals.",
+    )
+    p.add_argument("query", nargs="*", help="Card name (fuzzy) or Scryfall query with -s")
+    p.add_argument("-i", "--interactive", action="store_true",
+                   help="Stay in interactive single-key terminal mode")
+    p.add_argument("-s", "--search", action="store_true",
+                   help="Run full Scryfall search syntax query")
+    p.add_argument("-r", "--random", action="store_true",
+                   help="Fetch a random card (optional query filters random pool)")
+    p.add_argument("--party", action="store_true",
+                   help="Party Mode: loop random cards until any key is pressed (optional query filters pool)")
+    p.add_argument("--party-delay", type=float, default=default_party_delay,
+                   help=f"Seconds per card in Party Mode (default: {DEFAULT_PARTY_DELAY})")
+    p.add_argument("-b", "--back", action="store_true",
+                   help="Display back face of a double-faced card")
+    p.add_argument("-u", "--rulings", action="store_true",
+                   help="Display official Scryfall rulings")
+    p.add_argument("-l", "--legal", action="store_true",
+                   help="Display format legalities, prices, and set details")
+    p.add_argument("-p", "--page", type=int, default=1,
+                   help="Page number for long oracle text or rulings (default: 1)")
+    p.add_argument("--style", choices=["emblem", "photo", "text"], default=default_style,
+                   help="Left-pane display style (default: emblem -> crisp mana emblem + EDH telemetry)")
+    p.add_argument("--no-art", action="store_true",
+                   help="Shortcut for --style text (full-width text, fastest over slow baud)")
+    p.add_argument("--renderer", choices=["auto", "chafa", "pil", "none"], default="auto",
+                   help="ASCII photo art backend when using --style photo (default: auto)")
+    p.add_argument("--invert", action="store_true",
+                   help="Invert ASCII photo art luminance (when using --style photo)")
+    p.add_argument("--term", choices=["kaypro", "ansi", "plain"], default=default_term,
+                   help="Terminal clear-screen mode (default: kaypro / ADM-3A Ctrl-Z)")
+    p.add_argument("--clear-delay", type=float, default=default_delay,
+                   help=f"Seconds to pause after Kaypro Ctrl-Z clear (default: {DEFAULT_KAYPRO_CLEAR_DELAY})")
+    p.add_argument("--cols", type=int, default=DEFAULT_COLS,
+                   help=f"Max output columns (default: {DEFAULT_COLS} for Kaypro 80-col safety)")
+    p.add_argument("--rows", type=int, default=DEFAULT_ROWS,
+                   help=f"Terminal height in rows (default: {DEFAULT_ROWS})")
+    p.add_argument("--offline", action="store_true",
+                   help="Use local disk cache only (no network requests)")
+    p.add_argument("--refresh", action="store_true",
+                   help="Bypass cached data and fetch fresh results from Scryfall")
+    p.add_argument("--no-cache", action="store_true",
+                   help="Disable reading and writing the local disk cache")
+    p.add_argument("--timeout", type=float, default=12.0,
+                   help="HTTP timeout in seconds (default: 12)")
+    p.add_argument("--cache-info", action="store_true",
+                   help="Print cache location and size, then exit")
+    p.add_argument("--clear-cache", action="store_true",
+                   help="Clear the local disk cache and exit")
+    p.add_argument("--version", action="version", version=f"mtg {VERSION}")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.cache_info:
+        st = CardCache().stats()
+        kb = st["bytes"] / 1024.0
+        print(f"Cache path : {st['path']}")
+        print(f"Cards      : {st['cards']}")
+        print(f"Art files  : {st['art']}")
+        print(f"Rulings    : {st['rulings']}")
+        print(f"Disk usage : {kb:.1f} KB")
+        return 0
+
+    if args.clear_cache:
+        cache = CardCache()
+        cache.clear()
+        print(f"Cleared cache at {cache.root}")
+        return 0
+
+    query_str = " ".join(args.query).strip()
+    app = MTGApp(args)
+    try:
+        if args.party:
+            last_card, stop_key = app.run_party_mode(query=query_str or None)
+            if args.interactive and last_card is not None and stop_key not in ("\x03", "\x04", "q", "Q"):
+                return app.run_interactive(initial_card=last_card)
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            return 0
+
+        # No query and no --random -> enter interactive Kaypro shell
+        if not query_str and not args.random:
+            return app.run_interactive()
+
+        if args.random:
+            card = app.random_card(query_str or None)
+            if args.interactive:
+                return app.run_interactive(initial_card=card)
+            return app.run_oneshot_card(card)
+
+        if args.search:
+            results, total = app.search(query_str)
+            if not results:
+                print(f"No cards matched: {query_str}")
+                return 1
+            if args.interactive:
+                return app.run_interactive(initial_list=(f"SEARCH: {query_str}", results, total))
+            return app.run_oneshot_search(f"SEARCH: {query_str}", results, total)
+
+        card, cands = app.lookup_card(query_str)
+        if card is not None:
+            if args.interactive:
+                return app.run_interactive(initial_card=card)
+            return app.run_oneshot_card(card)
+        if cands:
+            if args.interactive:
+                return app.run_interactive(initial_list=(f"MATCHES: {query_str}", cands, len(cands)))
+            app.run_oneshot_search(f"AMBIGUOUS: {query_str}", cands, len(cands))
+            return 2
+
+        print(f"No card found for: {query_str}")
+        return 1
+    except ScryfallError as exc:
+        print(f"Lookup failed: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        app.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

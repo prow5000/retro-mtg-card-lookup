@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kaypro MTG Lookup — Card-Sized Cheat Sheet (2.5" x 3.5")</title>
+<style>
+  :root {
+    --page-bg: #111612;
+    --card-bg: #081409;
+    --card-panel: #0c1d0e;
+    --fg: #55ff66;
+    --fg-bright: #98ff9f;
+    --fg-dim: #2f9e3c;
+    --border: #3bd44b;
+    --border-outer: #030904;
+    --scanline: rgba(0, 0, 0, 0.22);
+    --cut: #3d6b42;
+  }
+
+  body.ink-saver {
+    --page-bg: #e9ece9;
+    --card-bg: #ffffff;
+    --card-panel: #f5f7f5;
+    --fg: #111111;
+    --fg-bright: #000000;
+    --fg-dim: #444444;
+    --border: #111111;
+    --border-outer: #111111;
+    --scanline: transparent;
+    --cut: #888888;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    background: var(--page-bg);
+    color: var(--fg);
+    font-family: "Liberation Mono", "Courier New", Courier, monospace;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 20px;
+    gap: 16px;
+  }
+
+  .toolbar {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+    font-size: 13px;
+    background: var(--card-panel);
+    border: 1px solid var(--border);
+    padding: 8px 14px;
+    border-radius: 6px;
+  }
+
+  .toolbar button {
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: bold;
+    padding: 5px 11px;
+    border: 1px solid var(--border);
+    background: var(--card-bg);
+    color: var(--fg-bright);
+    cursor: pointer;
+    border-radius: 4px;
+  }
+
+  .toolbar button:hover {
+    background: var(--border);
+    color: var(--card-bg);
+  }
+
+  .toolbar .hint {
+    color: var(--fg-dim);
+    font-size: 11px;
+  }
+
+  .sheet {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.18in;
+    justify-content: center;
+    align-items: flex-start;
+  }
+
+  .card-wrap {
+    padding: 4px;
+    border: 1px dashed var(--cut);
+  }
+
+  /* Exact standard Magic: The Gathering card size: 2.5in x 3.5in (63mm x 88mm) */
+  .mtg-card {
+    width: 2.5in;
+    height: 3.5in;
+    background: var(--border-outer);
+    border-radius: 0.12in;
+    padding: 0.085in;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    overflow: hidden;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .card-inner {
+    flex: 1;
+    background: var(--card-bg);
+    background-image: repeating-linear-gradient(
+      to bottom,
+      transparent 0px,
+      transparent 2px,
+      var(--scanline) 2px,
+      var(--scanline) 3px
+    );
+    border: 1.5px solid var(--border);
+    border-radius: 0.06in;
+    padding: 0.065in 0.07in 0.055in;
+    display: flex;
+    flex-direction: column;
+    gap: 0.04in;
+  }
+
+  .title-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border: 1px solid var(--border);
+    background: var(--card-panel);
+    padding: 2px 5px;
+    font-size: 8.6pt;
+    font-weight: bold;
+    color: var(--fg-bright);
+    letter-spacing: -0.2px;
+  }
+
+  .mana {
+    font-size: 7.4pt;
+    color: var(--fg);
+  }
+
+  .banner {
+    border: 1px solid var(--border);
+    background: var(--card-panel);
+    padding: 2.5px 4px;
+    text-align: center;
+    font-size: 6.3pt;
+    line-height: 1.15;
+    white-space: pre;
+    color: var(--fg-bright);
+  }
+
+  .type-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    padding: 1.5px 3px;
+    font-size: 6.7pt;
+    font-weight: bold;
+    color: var(--fg-bright);
+  }
+
+  .rules-box {
+    flex: 1;
+    border: 1px solid var(--border);
+    background: var(--card-panel);
+    padding: 3.5px 5px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    font-size: 6.35pt;
+    line-height: 1.24;
+  }
+
+  .section-hdr {
+    font-size: 6.1pt;
+    font-weight: bold;
+    color: var(--fg-bright);
+    border-bottom: 1px solid var(--fg-dim);
+    margin-bottom: 2px;
+    margin-top: 2px;
+    letter-spacing: 0.3px;
+  }
+
+  .section-hdr:first-child {
+    margin-top: 0;
+  }
+
+  .kv {
+    display: flex;
+    justify-content: space-between;
+    gap: 4px;
+  }
+
+  .k {
+    font-weight: bold;
+    color: var(--fg-bright);
+    white-space: nowrap;
+  }
+
+  .v {
+    color: var(--fg);
+    text-align: right;
+  }
+
+  .v-left {
+    color: var(--fg);
+    flex: 1;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    column-gap: 6px;
+    row-gap: 0.5px;
+  }
+
+  .flavor {
+    font-style: italic;
+    font-size: 5.75pt;
+    line-height: 1.18;
+    color: var(--fg-dim);
+    border-top: 1px dotted var(--fg-dim);
+    padding-top: 2.5px;
+    margin-top: 2px;
+  }
+
+  .footer-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 5.8pt;
+    color: var(--fg-dim);
+    padding: 0 2px;
+  }
+
+  .pt-box {
+    border: 1px solid var(--border);
+    background: var(--card-panel);
+    color: var(--fg-bright);
+    font-weight: bold;
+    font-size: 7.4pt;
+    padding: 0.5px 5px;
+    border-radius: 3px;
+  }
+
+  @page {
+    size: auto;
+    margin: 0.35in;
+  }
+
+  @media print {
+    body {
+      background: #ffffff;
+      padding: 0;
+      display: block;
+    }
+    .toolbar {
+      display: none !important;
+    }
+    .sheet {
+      justify-content: flex-start;
+      gap: 0.12in;
+    }
+    .card-wrap {
+      border-color: #888;
+      break-inside: avoid;
+    }
+  }
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <strong>Kaypro MTG Cheat Sheet (2.5" &times; 3.5" MTG Sleeve Size)</strong>
+    <button onclick="document.body.classList.toggle('ink-saver')">Toggle CRT Green / Ink-Saver B&amp;W</button>
+    <button onclick="window.print()">Print at 100% Scale</button>
+    <span class="hint">Cut on dashed lines &bull; fits standard 63&times;88mm MTG sleeves</span>
+  </div>
+
+  <div class="sheet">
+    <!-- FRONT CARD: INTERACTIVE KEYS -->
+    <div class="card-wrap">
+      <div class="mtg-card">
+        <div class="card-inner">
+          <div class="title-bar">
+            <span>Kaypro MTG Lookup</span>
+            <span class="mana">{K}{P}</span>
+          </div>
+          <div class="banner">  +===========================+
+  |  KAYPRO + RPi0  MTG v2.2  |
+  |  7-BIT ASCII  *  SCRYFALL |
+  +===========================+</div>
+          <div class="type-bar">
+            <span>Artifact &mdash; Reference Card</span>
+            <span>[FRONT]</span>
+          </div>
+          <div class="rules-box">
+            <div>
+              <div class="section-hdr">LAUNCH</div>
+              <div class="kv"><span class="k">mtg</span><span class="v">Interactive shell</span></div>
+              <div class="kv"><span class="k">mtg &lt;name&gt;</span><span class="v">One-shot fuzzy lookup</span></div>
+              <div class="kv"><span class="k">mtg -i &lt;name&gt;</span><span class="v">Lookup + stay open</span></div>
+
+              <div class="section-hdr">CARD VIEW KEYS</div>
+              <div class="grid-2">
+                <div><span class="k">G /</span> Lookup</div>
+                <div><span class="k">S</span> Search</div>
+                <div><span class="k">R</span> Random</div>
+                <div><span class="k">F</span> Flip DFC</div>
+                <div><span class="k">C</span> Card text</div>
+                <div><span class="k">U</span> Rulings</div>
+                <div><span class="k">L</span> Legal/$</div>
+                <div><span class="k">N P</span> Page +/-</div>
+                <div><span class="k">= M</span> Menu</div>
+                <div><span class="k">Q</span> Quit</div>
+              </div>
+
+              <div class="section-hdr">[===] JUNK DRAWER &amp; PARTY</div>
+              <div class="kv"><span class="k">A</span><span class="v">Cycle: Emblem / Photo / Text</span></div>
+              <div class="kv"><span class="k">I</span><span class="v">Invert photo art brightness</span></div>
+              <div class="kv"><span class="k">!</span><span class="v">Party Mode (Space=skip, key=stop)</span></div>
+              <div class="kv"><span class="k">H / W / ?</span><span class="v">History / Main / Help</span></div>
+            </div>
+            <div class="flavor">"Clear screen, drain UART, consult the Oracle."</div>
+          </div>
+          <div class="footer-bar">
+            <span>KPR #001 [M] &bull; FRONT</span>
+            <span class="pt-box">80/24</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- BACK CARD: CLI & SCRYFALL SYNTAX -->
+    <div class="card-wrap">
+      <div class="mtg-card">
+        <div class="card-inner">
+          <div class="title-bar">
+            <span>CLI &amp; Scryfall Guide</span>
+            <span class="mana">{R}{P}{0}</span>
+          </div>
+          <div class="type-bar">
+            <span>Instant &mdash; Pocket Manual</span>
+            <span>[BACK]</span>
+          </div>
+          <div class="rules-box">
+            <div>
+              <div class="section-hdr">ONE-SHOT CLI FLAGS</div>
+              <div class="kv"><span class="k">-s "query"</span><span class="v">Scryfall search list</span></div>
+              <div class="kv"><span class="k">-r [query]</span><span class="v">Random (optional filter)</span></div>
+              <div class="kv"><span class="k">--party [q]</span><span class="v">Auto-loop random cards</span></div>
+              <div class="kv"><span class="k">--party-delay N</span><span class="v">Sec/card (def: 8)</span></div>
+              <div class="kv"><span class="k">-b / -u / -l</span><span class="v">Back / Rulings / Legal</span></div>
+              <div class="kv"><span class="k">-p N</span><span class="v">Jump to page N</span></div>
+              <div class="kv"><span class="k">--style X</span><span class="v">emblem | photo | text</span></div>
+              <div class="kv"><span class="k">--no-art</span><span class="v">Fast full-width text</span></div>
+              <div class="kv"><span class="k">--offline</span><span class="v">Use local cache only</span></div>
+              <div class="kv"><span class="k">--term X</span><span class="v">kaypro | ansi | plain</span></div>
+
+              <div class="section-hdr">SCRYFALL SEARCH TIPS (S / -s)</div>
+              <div class="grid-2">
+                <div><span class="k">c:ur</span> Colors</div>
+                <div><span class="k">id:bg</span> EDH ID</div>
+                <div><span class="k">t:elf</span> Type</div>
+                <div><span class="k">mv&lt;=2</span> Mana val</div>
+                <div><span class="k">o:"draw"</span> Text</div>
+                <div><span class="k">r:mythic</span> Rarity</div>
+                <div><span class="k">f:edh</span> Format</div>
+                <div><span class="k">usd&lt;5</span> Price</div>
+              </div>
+              <div class="kv"><span class="k">is:commander</span><span class="v">Legal commanders</span></div>
+
+              <div class="section-hdr">KAYPRO ENV TUNING</div>
+              <div class="kv"><span class="k">KAYPRO_MTG_CLEAR_DELAY</span><span class="v">0.25s</span></div>
+              <div class="kv"><span class="k">KAYPRO_MTG_PARTY_DELAY</span><span class="v">8.0s</span></div>
+              <div class="kv"><span class="k">--cache-info / --clear-cache</span><span class="v">Cache</span></div>
+            </div>
+          </div>
+          <div class="footer-bar">
+            <span>KPR #002 [M] &bull; BACK</span>
+            <span class="pt-box">9600/8N1</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
